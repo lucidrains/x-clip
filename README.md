@@ -260,6 +260,60 @@ Each term is optional and off by default.
 | `logsumexp_reg_loss_weight` | logsumexp regularizer on the similarity rows (CRL); requires `asymmetric_infonce = True` |
 | `negative_mse_loss_weight` | MSE penalty on negative similarities |
 
+## Plato's Key
+
+Learnable orthogonal rotation and scale alignment (`RotationScale`) inspired by [Plato's Key](https://hazyresearch.stanford.edu/blog/2026-11-25-platos-key) (Cheng, Liu, Yau, Ré — Stanford Hazy Research) and the [Platonic Representation Hypothesis](https://arxiv.org/abs/2405.07987). Apply to all encoders (`use_rotation_scale = True`), a named subset (`'text'` or `('text', 'audio')`), a per-modality dict, or leave one anchor untouched (`rotation_scale_anchor = 'image'`).
+
+```python
+clip = CLIP(
+    image_encoder = image_encoder,
+    text_encoder = text_encoder,
+    dim_image = 512,
+    dim_text = 512,
+    dim_latent = 512,
+    rotation_scale_anchor = 'image'     # or use_rotation_scale = True
+)
+
+# optional 1-shot closed-form Procrustes init
+clip.fit_procrustes(text, images)
+```
+
+## Distance Functions & Hyperbolic Geodesic
+
+Supports `'cosine'` (default), `'dot'`, `'euclidean'`, `'squared_euclidean'`, `'chord'`, `'squared_chord'`, `'hyperbolic'` (Lorentz geodesic + optional HTC head from [Klein et al.](https://arxiv.org/abs/2610.20009)), `'hyperbolic_minkowski'`, or any custom callable `fn(x, y, *, all_pairs = False)`.
+
+```python
+clip = CLIP(
+    dim_text = 512,
+    dim_image = 512,
+    dim_latent = 512,
+    distance_fn = 'hyperbolic',
+    hyperbolic_curvature = 0.5,
+    hyperbolic_depth = 1
+)
+```
+
+## Trainer
+
+`CLIPTrainer` uses HuggingFace `accelerate` and automatically detects `RotationScale` layers, training alignment fast while keeping encoder learning rates small (and adaptively ramping them if alignment loss plateaus).
+
+```python
+from x_clip import CLIPTrainer
+
+trainer = CLIPTrainer(
+    clip,
+    dataset = dataset,
+    num_train_steps = 1000,
+    batch_size = 16,
+    plato_learning_rate = 1e-2,
+    encoder_learning_rate = 1e-5,
+    max_encoder_learning_rate = 3e-4,
+    adaptive_encoder_lr = True
+)
+
+trainer()
+```
+
 ## Custom Vision Self-supervised Learning Module
 
 You can pass your own vision self-supervised learning module through the `visual_ssl` keyword:
@@ -461,6 +515,32 @@ loss.backward()
     eprint  = {2403.12747},
     archivePrefix = {arXiv},
     primaryClass = {cs.CV}
+}
+
+@misc{huh2024platonic,
+    title   = {The Platonic Representation Hypothesis},
+    author  = {Minyoung Huh and Brian Cheung and Tongzhou Wang and Phillip Isola},
+    year    = {2024},
+    eprint  = {2405.07987},
+    archivePrefix = {arXiv},
+    primaryClass = {cs.LG}
+}
+
+@misc{cheng2026platoskey,
+    title        = {Plato's Key},
+    author       = {Vivien Cheng and Jerry Liu and Morris Yau and Christopher R{\'e}},
+    year         = {2026},
+    month        = {November},
+    howpublished = {Stanford Hazy Research Blog, \url{https://hazyresearch.stanford.edu/blog/2026-11-25-platos-key}}
+}
+
+@misc{klein2026outperforming1000euclideanlayers,
+    title   = {Outperforming 1000 Euclidean Layers With Hyperbolic Goal-Conditioned RL},
+    author  = {Timo Klein and Thomas Lang and Andrii Shkabrii and Lukas Miklautz and Claudia Plant and Yllka Velaj and Sebastian Tschiatschek},
+    year    = {2026},
+    eprint  = {2610.20009},
+    archivePrefix = {arXiv},
+    primaryClass = {cs.LG}
 }
 ```
 

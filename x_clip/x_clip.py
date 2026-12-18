@@ -1,6 +1,7 @@
 import math
 import copy
 from collections import namedtuple
+from collections.abc import Mapping
 from contextlib import nullcontext
 from functools import partial, wraps
 from itertools import combinations
@@ -22,6 +23,12 @@ from torch_einops_utils.torch_einops_utils import default, exists, identity, may
 from x_clip.mlm import MLM
 from x_clip.visual_ssl import SimSiam, SimCLR
 from x_clip.distributed import all_gather
+from x_clip.distances import (
+    HyperboloidHead,
+    cosine_similarity,
+    hyperboloid_expmap_0,
+    resolve_distance_and_similarity
+)
 
 # helper functions
 
@@ -39,6 +46,54 @@ def mask_fill(t, mask, value = None):
 
 def cast_tuple(t):
     return t if isinstance(t, (tuple, list)) else (t,)
+
+def cast_set(t):
+    if not exists(t):
+        return set()
+    return {t} if isinstance(t, str) else set(t)
+
+def unique_params(params):
+    seen = set()
+    for p in params:
+        if id(p) not in seen:
+            seen.add(id(p))
+            yield p
+
+def find_module(module, cls):
+    return next((m for m in module.modules() if isinstance(m, cls)), None)
+
+def resolve_rotation_scale_modalities(names, use_rotation_scale, anchor):
+    name_set = set(names)
+    assert not exists(anchor) or anchor in name_set, f'anchor {anchor!r} not in modalities {names}'
+
+    if exists(anchor) and use_rotation_scale is False:
+        use_rotation_scale = True
+
+    if use_rotation_scale is False:
+        return set(), set(), {}
+
+    per_modality_kwargs = {}
+
+    if use_rotation_scale is True:
+        rot = name_set - ({anchor} if exists(anchor) else set())
+    elif isinstance(use_rotation_scale, Mapping):
+        unknown = set(use_rotation_scale.keys()) - name_set
+        assert not unknown, f'unknown rotation scale modalities {unknown}'
+        rot = set()
+        for name, cfg in use_rotation_scale.items():
+            if not cfg:
+                continue
+            rot.add(name)
+            if isinstance(cfg, Mapping):
+                per_modality_kwargs[name] = dict(cfg)
+    else:
+        rot = cast_set(use_rotation_scale)
+        assert rot.issubset(name_set), f'unknown rotation scale modalities {rot - name_set}'
+
+    assert not exists(anchor) or anchor not in rot, f'anchor {anchor!r} cannot also be rotated'
+
+    leave_out = (name_set - rot) if len(rot) > 0 else set()
+    return rot, leave_out, per_modality_kwargs
 
 def log(t, eps = 1e-20):
     return torch.log(t + eps)
@@ -75,9 +130,12 @@ def average_directions(a_to_b, b_to_a, asymmetric = False):
 
 def infonce_from_sim(sim, temp = 1., decoupled = False):
     sim = sim * temp
-    pos = matrix_diag(sim.exp())
+    max_sim = sim.amax(dim = -1, keepdim = True).detach()
+    sim = sim - max_sim
 
     exp = sim.exp()
+    pos = matrix_diag(exp)
+
     if decoupled:
         exp = exp.masked_fill(torch.eye(size(sim, '... [j]'), device = sim.device, dtype = torch.bool), 0.)
 
@@ -429,7 +487,7 @@ def model_forward_with_context(
         enc = fn(*args)
 
         if freeze:
-            enc.detach_()
+            enc = enc.detach()
 
     return enc
 
@@ -447,6 +505,116 @@ class ModalitySSL(nn.Module):
 
         return self.module(x)
 
+# plato's key - Vivien Cheng et al. (Stanford Hazy Research)
+# https://hazyresearch.stanford.edu/blog/2026-11-25-platos-key
+
+@torch.no_grad()
+def polar_orthogonalize(weight, steps = 8, polish_steps = 4, eps = 1e-7):
+    orig_dtype = weight.dtype
+    x = weight.float()
+
+    transposed = x.shape[0] > x.shape[1]
+    x = x.T if transposed else x
+
+    spectral_bound = (x.abs().sum(dim = 0).amax() * x.abs().sum(dim = 1).amax()).sqrt()
+    x = x / torch.minimum(x.norm(), spectral_bound).clamp(min = eps)
+
+    a, b, c = (3.4445, -4.7750, 2.0315)
+    for _ in range(steps):
+        gram = x @ x.T
+        x = a * x + (b * gram + c * (gram @ gram)) @ x
+
+    for _ in range(polish_steps):
+        x = 1.5 * x - 0.5 * (x @ x.T @ x)
+
+    return (x.T if transposed else x).to(orig_dtype)
+
+# y = out_shift + scale * R(x - in_shift)
+
+class RotationScale(nn.Module):
+    def __init__(
+        self,
+        dim_in,
+        dim_out = None,
+        *,
+        init_scale = 1.,
+        learnable_scale = True,
+        learnable_bias = True,
+        polar_steps = 8,
+        polar_polish_steps = 4,
+        eps = 1e-7
+    ):
+        super().__init__()
+        dim_out = default(dim_out, dim_in)
+
+        self.dim_in = dim_in
+        self.dim_out = dim_out
+        self.polar_steps = polar_steps
+        self.polar_polish_steps = polar_polish_steps
+        self.eps = eps
+
+        self.weight = nn.Parameter(torch.eye(dim_out, dim_in))
+
+        scale = torch.tensor(float(init_scale))
+        if learnable_scale:
+            self.scale = nn.Parameter(scale)
+        else:
+            self.register_buffer('scale', scale)
+
+        if learnable_bias:
+            self.in_shift = nn.Parameter(torch.zeros(dim_in))
+            self.out_shift = nn.Parameter(torch.zeros(dim_out))
+        else:
+            self.register_parameter('in_shift', None)
+            self.register_parameter('out_shift', None)
+
+    @property
+    def orthogonal_weight(self):
+        q = polar_orthogonalize(
+            self.weight,
+            steps = self.polar_steps,
+            polish_steps = self.polar_polish_steps,
+            eps = self.eps
+        )
+        return self.weight + (q - self.weight).detach() if self.training else q
+
+    @torch.no_grad()
+    def fit_procrustes(self, source, target):
+        source, target = map(lambda t: rearrange(t, '... d -> (...) d').float(), (source, target))
+        assert source.shape[0] == target.shape[0], 'source and target must have the same number of samples'
+
+        if exists(self.in_shift):
+            source_mean = source.mean(dim = 0)
+            target_mean = target.mean(dim = 0)
+            source = source - source_mean
+            target = target - target_mean
+
+            self.in_shift.copy_(source_mean.to(self.in_shift))
+            self.out_shift.copy_(target_mean.to(self.out_shift))
+
+        source_cpu, target_cpu = source.cpu(), target.cpu()
+        u, _, vh = torch.linalg.svd(target_cpu.T @ source_cpu, full_matrices = False)
+        rot = u @ vh
+
+        projected_norm = (source_cpu @ rot.T).norm().clamp(min = self.eps)
+        scale = target_cpu.norm() / projected_norm
+
+        self.weight.copy_(rot.to(self.weight))
+        self.scale.copy_(scale.to(self.scale))
+
+        return self
+
+    def forward(self, x):
+        if exists(self.in_shift):
+            x = x - self.in_shift
+
+        x = F.linear(x, self.orthogonal_weight) * self.scale
+
+        if exists(self.out_shift):
+            x = x + self.out_shift
+
+        return x
+
 # modality tower
 
 class ModalityTower(nn.Module):
@@ -463,6 +631,8 @@ class ModalityTower(nn.Module):
         postprocess_fn = None,
         pass_mask = False,
         to_latent = None,
+        use_rotation_scale = False,
+        rotation_scale_kwargs = None,
         ssl_loss = None,
         ssl_loss_weight = 0.
     ):
@@ -470,6 +640,7 @@ class ModalityTower(nn.Module):
         assert pool in {'auto', 'cls', 'mean', 'none'}, f'unknown pooling mode {pool}'
 
         self.encoder = encoder
+        self.dim = dim
         self.dim_latent = dim_latent
         self.pool = pool
         self.has_cls_token = has_cls_token
@@ -477,12 +648,41 @@ class ModalityTower(nn.Module):
         self.mask_fn = mask_fn
         self.postprocess_fn = postprocess_fn
         self.pass_mask = pass_mask
+        self.has_custom_to_latent = exists(to_latent)
 
-        self.to_latent = default(to_latent, nn.Linear(dim, dim_latent, bias = False))
-        self.to_latent_extra = copy.deepcopy(self.to_latent)
+        self.to_latent = to_latent
+
+        if use_rotation_scale:
+            self.set_rotation_scale(rotation_scale_kwargs)
+        else:
+            self.to_latent = default(to_latent, nn.Linear(dim, dim_latent, bias = False))
+            self.to_latent_extra = copy.deepcopy(self.to_latent)
 
         self.ssl_loss = ssl_loss
         self.ssl_loss_weight = ssl_loss_weight
+
+    @property
+    def use_rotation_scale(self):
+        return exists(self.rotation_scale)
+
+    @property
+    def rotation_scale(self):
+        return find_module(self.to_latent, RotationScale)
+
+    @property
+    def rotation_scale_extra(self):
+        return find_module(self.to_latent_extra, RotationScale)
+
+    def set_rotation_scale(self, rotation_scale_kwargs = None):
+        kwargs = dict(default(rotation_scale_kwargs, {}))
+
+        if self.has_custom_to_latent:
+            rot = RotationScale(self.dim_latent, self.dim_latent, **kwargs)
+            self.to_latent = nn.Sequential(self.to_latent, rot)
+        else:
+            self.to_latent = RotationScale(self.dim, self.dim_latent, **kwargs)
+
+        self.to_latent_extra = copy.deepcopy(self.to_latent)
 
     def encode(self, x, mask = None, freeze = False):
         args = (x, mask) if self.pass_mask and exists(mask) else (x,)
@@ -519,52 +719,57 @@ def pair_similarities(
     latents_b_extra = None,
     mask_a = None,
     mask_b = None,
-    fine_grained = False
+    fine_grained = False,
+    similarity_fn = cosine_similarity
 ):
-    if fine_grained:
-        m, b, t = shape(latents_a, '[m] [b] [t] d')
-        n, i = shape(latents_b, '[n] b [i] d')
-
-        sim_a_to_b = einsum('m x t d, n y i d -> m n x y t i', latents_a, latents_b)
-
-        mask_b_exp = maybe_rearrange(mask_b, '(n y) i -> 1 n 1 y 1 i', n = n)
-        sim_a_to_b = mask_fill(sim_a_to_b, mask_b_exp)
-
-        a_to_b = reduce(sim_a_to_b, '... t i -> ... t', 'max')
-
-        mask_a_exp = maybe_rearrange(mask_a, '(m x) t -> m 1 x 1 t', m = m)
-        a_to_b = masked_mean(a_to_b, mask_a_exp, dim = -1)
-        a_to_b = rearrange(a_to_b, 'm n ... -> (m n) ...')
-
-        latents_a_extra = default(latents_a_extra, latents_a)
-        latents_b_extra = default(latents_b_extra, latents_b)
-
-        sim_b_to_a = einsum('m x t d, n y i d -> m n x y i t', latents_a_extra, latents_b_extra)
-
-        mask_a_exp = maybe_rearrange(mask_a, '(m x) t -> m 1 x 1 1 t', m = m)
-        sim_b_to_a = mask_fill(sim_b_to_a, mask_a_exp)
-
-        b_to_a = reduce(sim_b_to_a, '... i t -> ... i', 'max')
-
-        mask_b_exp = maybe_rearrange(mask_b, '(n y) i -> 1 n 1 y i', n = n)
-        b_to_a = masked_mean(b_to_a, mask_b_exp, dim = -1)
-        b_to_a = rearrange(b_to_a, 'm n ... -> (m n) ...')
-
-        return a_to_b, b_to_a
-
-    sim_a_to_b = einsum('m i d, n j d -> m n i j', latents_a, latents_b)
-    a_to_b = rearrange(sim_a_to_b, 'm n ... -> (m n) ...')
-
     latents_a_extra = default(latents_a_extra, latents_a)
     latents_b_extra = default(latents_b_extra, latents_b)
 
-    sim_b_to_a = einsum('m i d, n j d -> m n j i', latents_a_extra, latents_b_extra)
+    if fine_grained:
+        m = size(latents_a, '[m] b t d')
+        n = size(latents_b, '[n] b i d')
+
+        def maxsim(src, dst, src_mask, dst_mask):
+            sim = similarity_fn(src, dst, all_pairs = True)
+            sim = mask_fill(sim, dst_mask)
+            sim = reduce(sim, '... p q -> ... p', 'max')
+            sim = masked_mean(sim, src_mask, dim = -1)
+            return rearrange(sim, 'm n ... -> (m n) ...')
+
+        a_to_b = maxsim(
+            rearrange(latents_a, 'm x t d -> m 1 x 1 t d'),
+            rearrange(latents_b, 'n y i d -> 1 n 1 y i d'),
+            maybe_rearrange(mask_a, '(m x) t -> m 1 x 1 t', m = m),
+            maybe_rearrange(mask_b, '(n y) i -> 1 n 1 y 1 i', n = n)
+        )
+
+        b_to_a = maxsim(
+            rearrange(latents_b_extra, 'n y i d -> 1 n 1 y i d'),
+            rearrange(latents_a_extra, 'm x t d -> m 1 x 1 t d'),
+            maybe_rearrange(mask_b, '(n y) i -> 1 n 1 y i', n = n),
+            maybe_rearrange(mask_a, '(m x) t -> m 1 x 1 1 t', m = m)
+        )
+
+        return a_to_b, b_to_a
+
+    sim_a_to_b = similarity_fn(
+        rearrange(latents_a, 'm i d -> m 1 i d'),
+        rearrange(latents_b, 'n j d -> 1 n j d'),
+        all_pairs = True
+    )
+    a_to_b = rearrange(sim_a_to_b, 'm n ... -> (m n) ...')
+
+    sim_b_to_a = similarity_fn(
+        rearrange(latents_b_extra, 'n j d -> 1 n j d'),
+        rearrange(latents_a_extra, 'm i d -> m 1 i d'),
+        all_pairs = True
+    )
     b_to_a = rearrange(sim_b_to_a, 'm n ... -> (m n) ...')
 
     return a_to_b, b_to_a
 
-def intra_modal_off_diagonal(t):
-    sim = einsum('m i d, m j d -> m i j', t, t)
+def intra_modal_off_diagonal(t, similarity_fn = cosine_similarity):
+    sim = similarity_fn(t, t, all_pairs = True)
     return off_diagonal(sim)
 
 def mask_from_pad_id(x, pad_id):
@@ -638,15 +843,43 @@ class CLIP(nn.Module):
         asymmetric_infonce = False,
         logsumexp_reg_loss_weight = 0.,
         negative_mse_loss_weight = 0.,
+        use_rotation_scale = False,
+        rotation_scale_anchor = None,
+        rotation_scale_kwargs = None,
+        distance_fn = None,
+        similarity_fn = None,
+        hyperbolic_curvature = 0.5,
+        hyperbolic_depth = 0,
+        l2norm_latents = None,
         **kwargs
     ):
         super().__init__()
+
+        # distance and geometry
+
+        dist_spec = resolve_distance_and_similarity(
+            distance_fn = distance_fn,
+            similarity_fn = similarity_fn,
+            hyperbolic_curvature = hyperbolic_curvature
+        )
+
+        l2norm_latents = default(l2norm_latents, dist_spec.default_l2norm)
+        assert not (dist_spec.is_hyperbolic and l2norm_latents), 'hyperbolic geometry cannot be combined with l2norm_latents'
+        assert not (dist_spec.is_hyperbolic and hyperbolic_curvature <= 0.), 'hyperbolic_curvature must be positive'
+        assert hyperbolic_depth >= 0, 'hyperbolic_depth must be non-negative'
+
+        self.distance_fn = dist_spec.distance
+        self.similarity_fn = dist_spec.similarity
+        self.use_hyperbolic = dist_spec.is_hyperbolic
+        self.hyperbolic_curvature = hyperbolic_curvature
+        self.hyperbolic_depth = hyperbolic_depth
 
         # store some parameters for access
 
         self.dim_text = dim_text
         self.dim_image = dim_image
         self.dim_latent = dim_latent
+        self.l2norm_latents = l2norm_latents
 
         self.image_channels = channels
         self.image_size = visual_image_size
@@ -823,6 +1056,14 @@ class CLIP(nn.Module):
 
             configs.update(extra_modalities)
 
+        # plato's key alignment
+
+        rot_modalities, leave_out, per_modality_rot_kwargs = resolve_rotation_scale_modalities(
+            tuple(configs.keys()),
+            use_rotation_scale,
+            rotation_scale_anchor
+        )
+
         towers = {}
 
         for name, config in configs.items():
@@ -834,18 +1075,196 @@ class CLIP(nn.Module):
                 config = dict(config)
                 config_dim_latent = config.pop('dim_latent', dim_latent)
                 assert config_dim_latent == dim_latent, f'modality {name} latent dim must match {dim_latent}'
-
                 tower = ModalityTower(dim_latent = config_dim_latent, **config)
 
             assert tower.dim_latent == dim_latent, f'modality {name} latent dim must match {dim_latent}'
+
+            can_leave_identity = (
+                name in leave_out
+                and not tower.use_rotation_scale
+                and not tower.has_custom_to_latent
+                and tower.dim == dim_latent
+            )
+
+            if name in rot_modalities and not tower.use_rotation_scale:
+                rot_kwargs = dict(default(rotation_scale_kwargs, {}))
+                rot_kwargs.update(per_modality_rot_kwargs.get(name, {}))
+                tower.set_rotation_scale(rot_kwargs)
+            elif can_leave_identity:
+                tower.to_latent = nn.Identity()
+                tower.to_latent_extra = nn.Identity()
 
             towers[name] = tower
 
         assert len(towers) > 0, 'at least one modality must be provided'
 
         self.modalities = nn.ModuleDict(towers)
+        self.rotation_scale_anchor = rotation_scale_anchor
+        self.rotation_scale_modalities = tuple(name for name, tower in towers.items() if tower.use_rotation_scale)
+
+        # optional per-modality hyperboloid HTC heads (Klein et al. 2026)
+
+        self.hyperboloid_heads = None
+        self.hyperboloid_heads_extra = None
+
+        if self.use_hyperbolic and hyperbolic_depth > 0:
+            self.hyperboloid_heads = nn.ModuleDict({
+                name: HyperboloidHead(dim_latent, curvature = hyperbolic_curvature, depth = hyperbolic_depth)
+                for name in towers
+            })
+            if extra_latent_projection:
+                self.hyperboloid_heads_extra = copy.deepcopy(self.hyperboloid_heads)
 
         self.temperature = nn.Parameter(torch.tensor(1.))
+
+    def calc_distance(self, a, b, *, all_pairs = False):
+        return self.distance_fn(a, b, all_pairs = all_pairs)
+
+    def calc_similarity(self, a, b, *, all_pairs = False):
+        return self.similarity_fn(a, b, all_pairs = all_pairs)
+
+    def map_to_manifold(self, name, t, extra = False):
+        if not self.use_hyperbolic:
+            return l2norm(t) if self.l2norm_latents else t
+
+        if not exists(self.hyperboloid_heads):
+            return hyperboloid_expmap_0(t, curvature = self.hyperbolic_curvature)
+
+        use_extra = extra and exists(self.hyperboloid_heads_extra)
+        heads = self.hyperboloid_heads_extra if use_extra else self.hyperboloid_heads
+        return heads[name](t)
+
+    def rotation_scale_parameters(self):
+        modules = []
+        for tower in self.modalities.values():
+            modules.append(tower.rotation_scale)
+            if self.extra_latent_projection:
+                modules.append(tower.rotation_scale_extra)
+
+        return unique_params(p for m in modules if exists(m) for p in m.parameters())
+
+    def encoder_parameters(self, modalities = None, exclude = None):
+        names = tuple(self.modalities.keys()) if not exists(modalities) else cast_tuple(modalities)
+        exclude_set = cast_set(exclude)
+
+        return unique_params(
+            p for name in names if name not in exclude_set
+            for p in self.modalities[name].encoder.parameters()
+        )
+
+    def parameter_groups(
+        self,
+        *,
+        alignment_lr = 1e-2,
+        encoder_lr = 1e-5,
+        other_lr = 1e-3,
+        freeze_anchor = True,
+        exclude_encoders = None,
+        weight_decay = 0.,
+        alignment_weight_decay = 0.
+    ):
+        exclude_set = cast_set(exclude_encoders)
+        if freeze_anchor and exists(self.rotation_scale_anchor):
+            exclude_set.add(self.rotation_scale_anchor)
+
+        excluded_ids = {
+            id(p) for name in exclude_set if name in self.modalities
+            for p in self.modalities[name].encoder.parameters()
+        }
+
+        if not self.extra_latent_projection:
+            excluded_ids |= {
+                id(p) for t in self.modalities.values()
+                if t.to_latent_extra is not t.to_latent
+                for p in t.to_latent_extra.parameters()
+            }
+
+        align_params = [p for p in self.rotation_scale_parameters() if p.requires_grad]
+        align_ids = {id(p) for p in align_params}
+
+        enc_params = [
+            p for p in self.encoder_parameters(exclude = exclude_set)
+            if p.requires_grad and id(p) not in align_ids
+        ]
+        taken_ids = align_ids | {id(p) for p in enc_params} | excluded_ids
+
+        other_params = [
+            p for p in unique_params(self.parameters())
+            if p.requires_grad and id(p) not in taken_ids
+        ]
+
+        specs = (
+            ('alignment', align_params, alignment_lr, alignment_weight_decay),
+            ('encoders', enc_params, encoder_lr, weight_decay),
+            ('other', other_params, other_lr, weight_decay),
+        )
+
+        return [
+            {'name': name, 'params': params, 'lr': lr, 'weight_decay': wd}
+            for name, params, lr, wd in specs
+            if len(params) > 0
+        ]
+
+    @torch.no_grad()
+    def fit_procrustes(
+        self,
+        text = None,
+        image = None,
+        *,
+        modalities = None,
+        anchor = None
+    ):
+        anchor = default(anchor, self.rotation_scale_anchor)
+        if not exists(anchor):
+            non_rotated = [name for name, tower in self.modalities.items() if not tower.use_rotation_scale]
+            if len(non_rotated) == 1:
+                anchor = non_rotated[0]
+
+        assert exists(anchor), 'anchor modality must be provided or configured via rotation_scale_anchor'
+
+        inputs = dict(modalities or {})
+        if exists(text):
+            inputs['text'] = text
+        if exists(image):
+            inputs['image'] = image
+
+        assert anchor in inputs, f'anchor modality {anchor!r} must be present in inputs'
+        assert set(inputs).issubset(set(self.modalities.keys())), (
+            f'unknown modalities {set(inputs) - set(self.modalities.keys())}'
+        )
+
+        def encode_pooled(name, x, apply_rotation = True):
+            tower = self.modalities[name]
+            mask = tower.mask_fn(x) if exists(tower.mask_fn) else None
+            feat = tower.encode(x, mask = mask, freeze = True)
+
+            if tower.strip_cls_before_projection and tower.has_cls_token and feat.ndim == 3:
+                feat = feat[:, 1:]
+
+            if apply_rotation:
+                feat = tower.project(feat)
+            elif isinstance(tower.to_latent, nn.Sequential):
+                for sub in tower.to_latent:
+                    if isinstance(sub, RotationScale):
+                        break
+                    feat = sub(feat)
+
+            return tower.pool_latent(feat[None])[0]
+
+        target = encode_pooled(anchor, inputs[anchor])
+
+        for name, x in inputs.items():
+            tower = self.modalities[name]
+            if name == anchor or not exists(tower.rotation_scale):
+                continue
+
+            source = encode_pooled(name, x, apply_rotation = False)
+            tower.rotation_scale.fit_procrustes(source, target)
+
+            if self.extra_latent_projection and exists(tower.rotation_scale_extra):
+                tower.rotation_scale_extra.load_state_dict(tower.rotation_scale.state_dict())
+
+        return self
 
     def forward(
         self,
@@ -984,27 +1403,29 @@ class CLIP(nn.Module):
             latent = tower.project(enc)
             latent = rearrange(latent, '(v b) ... -> v b ...', v = views)
 
-            pooled_latents[name] = tower.pool_latent(latent)
+            pooled_latent = tower.pool_latent(latent)
 
             strip_cls = self.use_all_token_embeds and tower.has_cls_token and not tower.strip_cls_before_projection
 
             if strip_cls and latent.ndim == 4:
                 latent = latent[..., 1:, :]
 
-            latents[name] = latent
+            latents[name] = self.map_to_manifold(name, latent)
+            pooled_latents[name] = self.map_to_manifold(name, pooled_latent)
 
             if self.extra_latent_projection:
                 latent_extra = tower.project(enc, extra = True)
                 latent_extra = rearrange(latent_extra, '(v b) ... -> v b ...', v = views)
 
-                pooled_latents_extra[name] = tower.pool_latent(latent_extra)
+                pooled_latent_extra = tower.pool_latent(latent_extra)
 
                 if strip_cls and latent_extra.ndim == 4:
                     latent_extra = latent_extra[..., 1:, :]
 
-                latents_extra[name] = latent_extra
+                latents_extra[name] = self.map_to_manifold(name, latent_extra, extra = True)
+                pooled_latents_extra[name] = self.map_to_manifold(name, pooled_latent_extra, extra = True)
             else:
-                latents_extra[name] = latent
+                latents_extra[name] = latents[name]
                 pooled_latents_extra[name] = pooled_latents[name]
 
         # early return latents
@@ -1058,12 +1479,12 @@ class CLIP(nn.Module):
                     a_latent = latents_extra[a][0] if use_extra else latents[a][0]
                     b_latent = latents_extra[b][0] if use_extra else latents[b][0]
 
-                    return einsum('b t d, b i d -> b t i', a_latent, b_latent) * temp
+                    return self.calc_similarity(a_latent, b_latent, all_pairs = True) * temp
 
                 a_latent = pooled_latents_extra[a][0] if use_extra else pooled_latents[a][0]
                 b_latent = pooled_latents_extra[b][0] if use_extra else pooled_latents[b][0]
 
-                return einsum('b d, b d -> b', a_latent, b_latent) * temp
+                return self.calc_similarity(a_latent, b_latent, all_pairs = False) * temp
 
             similarities = {}
             use_extra = self.extra_latent_projection and not text_to_image
@@ -1072,7 +1493,7 @@ class CLIP(nn.Module):
                 a_latent = pooled_latents_extra[a][0] if use_extra else pooled_latents[a][0]
                 b_latent = pooled_latents_extra[b][0] if use_extra else pooled_latents[b][0]
 
-                similarities[(a, b)] = einsum('b d, b d -> b', a_latent, b_latent) * temp
+                similarities[(a, b)] = self.calc_similarity(a_latent, b_latent, all_pairs = False) * temp
 
             return similarities
 
@@ -1082,15 +1503,20 @@ class CLIP(nn.Module):
             first_name = active_names[0]
 
             latents[first_name], sizes = all_gather(latents[first_name], 2, None)
+            pooled_latents[first_name], _ = all_gather(pooled_latents[first_name], 2, sizes)
 
             for name in active_names[1:]:
                 latents[name], _ = all_gather(latents[name], 2, sizes)
+                pooled_latents[name], _ = all_gather(pooled_latents[name], 2, sizes)
 
             if self.extra_latent_projection:
-                latents_extra[first_name], _ = all_gather(latents_extra[first_name], 2, sizes)
-
-                for name in active_names[1:]:
+                for name in active_names:
                     latents_extra[name], _ = all_gather(latents_extra[name], 2, sizes)
+                    pooled_latents_extra[name], _ = all_gather(pooled_latents_extra[name], 2, sizes)
+            else:
+                for name in active_names:
+                    latents_extra[name] = latents[name]
+                    pooled_latents_extra[name] = pooled_latents[name]
 
             for name in active_names:
                 mask = masks[name]
@@ -1100,15 +1526,6 @@ class CLIP(nn.Module):
                     mask = rearrange(mask, '(v b) ... -> v b ...', v = views).to(torch.uint8)
                     mask, _ = all_gather(mask, 1, sizes)
                     masks[name] = rearrange(mask, 'v b ... -> (v b) ...').bool()
-
-            for name in active_names:
-                tower = self.modalities[name]
-                pooled_latents[name] = tower.pool_latent(latents[name])
-
-                if self.extra_latent_projection:
-                    pooled_latents_extra[name] = tower.pool_latent(latents_extra[name])
-                else:
-                    pooled_latents_extra[name] = pooled_latents[name]
 
         # pairwise alignment over all modalities, as in AudioCLIP
         # https://arxiv.org/abs/2106.13043 -> generalized to n modalities, https://arxiv.org/abs/2403.12747
@@ -1136,7 +1553,8 @@ class CLIP(nn.Module):
                 latents_b_extra = b_latents_extra if self.extra_latent_projection else None,
                 mask_a = a_mask,
                 mask_b = b_mask,
-                fine_grained = fine_grained
+                fine_grained = fine_grained,
+                similarity_fn = self.similarity_fn
             )
 
             pair_sims[(a, b)] = (a_to_b, b_to_a)
@@ -1157,7 +1575,7 @@ class CLIP(nn.Module):
         if self.has_sim_reg_loss:
             def averaged_intra_modal_sims(latent_dict):
                 return {
-                    name: intra_modal_off_diagonal(latent_dict[name]).mean(dim = 0)
+                    name: intra_modal_off_diagonal(latent_dict[name], self.similarity_fn).mean(dim = 0)
                     for name in active_names
                 }
 
