@@ -1,6 +1,6 @@
 [project]
 name = "x-clip"
-version = "0.16.1"
+version = "0.16.2"
 description = "X-CLIP"
 readme = "README.md"
 requires-python = ">=3.9"
