@@ -99,14 +99,8 @@ def log(t, eps = 1e-20):
     return torch.log(t + eps)
 
 def matrix_diag(t):
-    device = t.device
-    i, j = shape(t, '... [i] [j]')
-    num_diag_el = min(i, j)
-    i_range = torch.arange(i, device = device)
-    j_range = torch.arange(j, device = device)
-    diag_mask = rearrange(i_range, 'i -> i 1') == rearrange(j_range, 'j -> 1 j')
-    diag_el = t.masked_select(diag_mask)
-    return rearrange(diag_el, '(b d) -> b d', d = num_diag_el)
+    diag = t.diagonal(dim1 = -2, dim2 = -1)
+    return diag.reshape(-1, diag.shape[-1])
 
 def off_diagonal(t):
     i, j = shape(t, '... [i] [j]')
