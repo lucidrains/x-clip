@@ -392,16 +392,16 @@ class TextTransformer(nn.Module):
             pos_emb = self.abs_pos_emb(torch.arange(n, device = device))
             x = x + rearrange(pos_emb, 'n d -> 1 n d')
 
-        rotary_pos_emb = None
-        if exists(self.rotary_pos_emb):
-            rotary_pos_emb = self.rotary_pos_emb(n + 1, device = device)
-
         if exists(self.cls_token):
             cls_tokens = repeat(self.cls_token, 'd -> b 1 d', b = b)
             x = torch.cat((cls_tokens, x), dim = 1)
 
             if exists(mask):
                 mask = F.pad(mask, (1, 0), value = True)
+
+        rotary_pos_emb = None
+        if exists(self.rotary_pos_emb):
+            rotary_pos_emb = self.rotary_pos_emb(x.shape[1], device = device)
 
         out = self.transformer(x, mask = mask, rotary_pos_emb = rotary_pos_emb)
         return out
