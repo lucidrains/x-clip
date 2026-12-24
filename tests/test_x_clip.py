@@ -332,6 +332,22 @@ def test_x_clip_fine_grained_e2e():
     assert torch.isfinite(loss)
     loss.backward()
 
+@pytest.mark.parametrize('text_causal_mask', (False, True))
+def test_x_clip_text_rotary_pos_emb(text_causal_mask):
+    clip = make_clip(
+        text_rotary_pos_emb = True,
+        text_causal_mask = text_causal_mask,
+        text_eos_id = 1 if text_causal_mask else None
+    )
+
+    text, images = make_data()
+    text[:, -1] = 1
+
+    loss = clip(text, images, return_loss = True)
+
+    assert torch.isfinite(loss)
+    loss.backward()
+
 def test_spectral_contrastive_learning_rejects_fine_grained():
     with pytest.raises(AssertionError):
         make_clip(use_all_token_embeds = True, spectral_loss_weight = 0.1)
